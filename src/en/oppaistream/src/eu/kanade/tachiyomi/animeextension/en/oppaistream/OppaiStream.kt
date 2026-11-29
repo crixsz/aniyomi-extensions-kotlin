@@ -20,6 +20,8 @@ import eu.kanade.tachiyomi.util.asJsoup
 import eu.kanade.tachiyomi.util.parseAs
 import extensions.utils.getPreferencesLazy
 import okhttp3.FormBody
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.nodes.Document
@@ -127,7 +129,8 @@ class OppaiStream : AnimeHttpSource(), ConfigurableAnimeSource {
         val name = document.selectFirst("h1#episode-title")?.text()
             ?.replace(EPISODE_SUFFIX_REGEX, "")
             ?.trim()
-            .orEmpty()
+            ?.takeIf(String::isNotEmpty)
+            ?: seriesNameFromWatchUrl(response.request.url).orEmpty()
         title = name
         description = document.selectFirst("article#episode-description")?.text()
             ?.removePrefix("Episode Overview")
@@ -155,20 +158,26 @@ class OppaiStream : AnimeHttpSource(), ConfigurableAnimeSource {
     }
 
     // ============================== Episodes ==============================
-    override fun episodeListParse(response: Response): List<SEpisode> {
-        val document = response.asJsoup()
-        val seriesUrl = extractSeriesUrl(document)
-        val seriesDocument = if (seriesUrl != null) {
-            client.newCall(GET(seriesUrl, headers)).execute().asJsoup()
-        } else {
-            document
-        }
-
-        return seriesDocument.select("div.wrap-episodes a.episode")
+    override fun episodeListParse(response: Response): List<SEpisode> =
+        seriesDocument(response.asJsoup(), response.request.url)
+            .select(EPISODE_SELECTOR)
             .mapNotNull(::episodeFromElement)
             .distinctBy { it.url }
             .sortedBy { it.episode_number }
+
+    // The episode page links to its series page through JSON-LD. Titles that require a login
+    // serve a stripped page without it, so the series page is derived from the watch URL too.
+    private fun seriesDocument(document: Document, url: HttpUrl): Document {
+        val candidates = listOfNotNull(extractSeriesUrl(document), seriesUrlFromWatchUrl(url)).distinct()
+
+        return candidates.firstNotNullOfOrNull { candidate ->
+            runCatching {
+                client.newCall(GET(candidate, headers)).execute().asJsoup().takeIf { it.hasEpisodes() }
+            }.getOrNull()
+        } ?: document
     }
+
+    private fun Document.hasEpisodes() = selectFirst(EPISODE_SELECTOR) != null
 
     private fun extractSeriesUrl(document: Document): String? {
         val json = document.selectFirst("script[type=application/ld+json]")
@@ -176,6 +185,22 @@ class OppaiStream : AnimeHttpSource(), ConfigurableAnimeSource {
             ?.replace("\\/", "/")
             ?: return null
         return SERIES_URL_REGEX.find(json)?.value
+    }
+
+    private fun seriesUrlFromWatchUrl(url: HttpUrl): String? {
+        val name = seriesNameFromWatchUrl(url) ?: return null
+        return "$baseUrl/series/${encode(name, "UTF-8").replace("+", "%20")}"
+    }
+
+    private fun seriesNameFromWatchUrl(url: HttpUrl): String? {
+        val slug = watchSlug(url) ?: return null
+        return slug.replace(EPISODE_NUMBER_REGEX, "").takeIf { it.isNotBlank() && it != slug }
+    }
+
+    private fun watchSlug(url: HttpUrl): String? {
+        val segments = url.pathSegments
+        val index = segments.indexOf("watch")
+        return if (index < 0) null else segments.getOrNull(index + 1)
     }
 
     private fun episodeFromElement(element: Element): SEpisode? {
@@ -217,6 +242,11 @@ class OppaiStream : AnimeHttpSource(), ConfigurableAnimeSource {
             ?.let { CONTENT_URL_REGEX.find(it)?.groupValues?.get(1) }
 
         if (folder == null) {
+            // Titles that require a login hide the player variables, but their series page is
+            // public and exposes the media folder through the episode thumbnails.
+            val resolvedVideos = seriesVideos(response.request.url, subtitles)
+            if (resolvedVideos.isNotEmpty()) return resolvedVideos
+
             return listOfNotNull(jsonLdUrl?.let { Video(it, "1080p", it, headers, subtitles) })
         }
 
@@ -263,6 +293,49 @@ class OppaiStream : AnimeHttpSource(), ConfigurableAnimeSource {
         "4k" -> "4K"
         else -> "${resolution}p"
     }
+
+    private fun seriesVideos(url: HttpUrl, subtitles: List<Track>): List<Video> {
+        val episode = watchSlug(url)
+            ?.let { EPISODE_NUMBER_REGEX.find(it)?.groupValues?.get(1) }
+            ?: return emptyList()
+        val seriesUrl = seriesUrlFromWatchUrl(url) ?: return emptyList()
+
+        val element = runCatching {
+            client.newCall(GET(seriesUrl, headers)).execute().asJsoup()
+        }.getOrNull()
+            ?.select(EPISODE_SELECTOR)
+            ?.firstOrNull { it.attr("epid") == episode }
+            ?: return emptyList()
+
+        val pics = element.attr("data-pics").toHttpUrlOrNull() ?: return emptyList()
+        val segments = pics.pathSegments.filter(String::isNotEmpty)
+        if (segments.size < 2 || !segments.last().startsWith("pics")) return emptyList()
+
+        val base = "${pics.scheme}://${pics.host}"
+        val folder = segments.dropLast(1).joinToString("/")
+
+        // Newer titles ship DASH manifests per resolution, older ones a single progressive file.
+        if (element.attr("data-layout") == "2") {
+            val paddedEpisode = episode.padStart(2, '0')
+            return DASH_RESOLUTIONS.mapNotNull { resolution ->
+                "$base/$folder/${resolutionFolder(resolution)}/dash$paddedEpisode/manifest.mpd"
+                    .takeIf(::mediaExists)
+                    ?.let { Video(it, qualityLabel(resolution), it, headers, subtitles) }
+            }
+        }
+
+        return PROGRESSIVE_FORMATS.mapNotNull { format ->
+            "$base/$folder/ep.$format"
+                .takeIf(::mediaExists)
+                ?.let { Video(it, format.uppercase(), it, headers, subtitles) }
+        }
+    }
+
+    private fun mediaExists(url: String): Boolean = runCatching {
+        client.newCall(Request.Builder().url(url).head().headers(headers).build())
+            .execute()
+            .use { it.isSuccessful }
+    }.getOrDefault(false)
 
     private fun qualityLabel(resolution: String): String = when (resolution.lowercase()) {
         "4k" -> "2160p"
@@ -391,8 +464,12 @@ class OppaiStream : AnimeHttpSource(), ConfigurableAnimeSource {
     companion object {
         private const val SEARCH_LIMIT = 16
         private const val DEFAULT_STORAGE_BASE = "https://s1.myspacecat.pictures"
+        private const val EPISODE_SELECTOR = "div.wrap-episodes a.episode"
+        private val DASH_RESOLUTIONS = listOf("4k", "1080", "720")
+        private val PROGRESSIVE_FORMATS = listOf("mp4", "webm")
 
         private val EPISODE_SUFFIX_REGEX = Regex("""\s+Episode\s+\d+\s*$""")
+        private val EPISODE_NUMBER_REGEX = Regex("""-(\d+)$""")
         private val DESCRIPTION_FOOTER_REGEX = Regex("""\s*Watch .* on Oppai\.Stream for FREE!\s*$""")
         private val SERIES_URL_REGEX = Regex("""https://oppai\.stream/series/[^"]+""")
         private val CONTENT_URL_REGEX = Regex("\"contentUrl\":\"([^\"]+)\"")
