@@ -227,7 +227,9 @@ class Hentaigasm : ParsedAnimeHttpSource() {
             runCatching { episodeFromElement(element) }.getOrNull()
         }
             .distinctBy { it.url }
-            .sortedBy { it.episode_number }
+            // Newest first, matching the app's source ordering convention, so "next episode"
+            // advances instead of going backwards.
+            .sortedByDescending { it.episode_number }
     }
 
     override fun episodeListSelector(): String = LISTING_ITEM_SELECTOR
