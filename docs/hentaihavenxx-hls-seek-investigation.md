@@ -9,7 +9,12 @@ gets stuck on a loading spinner. The same failure reproduces with desktop `mpv`
 using the raw HLS URL, which means the problem is in the player's HLS
 implementation, not in the extension, the site's ads, or a corrupt upload.
 
-Affected extension: `src/en/hentaihavenxx` (v14.6).
+A workaround was added on 2026-12-04: the extension builds a local DASH
+manifest from the same segments, and mpv seeks that manifest normally. See
+[Extension workaround](#extension-workaround-local-dash-manifest-implemented).
+
+Affected extension: `src/en/hentaihavenxx` (through v14.6; v14.7 adds the DASH
+workaround).
 
 ## Symptoms
 
@@ -149,24 +154,43 @@ mpv/ffmpeg's HLS demuxer does not seek this layout reliably:
 
 Aniyomi uses the same mpv/ffmpeg engine, so it inherits the same behaviour.
 
-## Why the extension cannot fix it
+## Why the extension cannot fix it with HLS
 
 - The extension only returns the HLS master URL. The player performs the seek.
-- The extension API in this repo (`aniyomi-extensions-lib`) does not expose
-  per-video player options (`mpvArgs`, etc.), so the extension cannot pass
-  options such as `hr-seek=no`.
 - The provider exposes no muxed-audio or progressive MP4 source for full
   episodes. The only `.mp4` files in the page are 30-second preview clips.
 - Rewriting the playlist locally is not viable: mpv/ffmpeg blocks nested
   network playlists when the parent playlist is a local file or `data:` URI
   (`Protocol 'https' not on whitelist 'file,crypto,data'`).
 
+## Extension workaround: local DASH manifest (implemented)
+
+Since the media segments themselves are valid, the extension now rewrites the
+provider's HLS layout into a DASH manifest and returns that to the player:
+
+- `videoListParse` fetches each video media playlist and the audio playlist,
+  parses their `#EXT-X-MAP` init URLs, segment URLs, and `#EXTINF` durations.
+- It writes an `.mpd` with a `SegmentTemplate` + `SegmentTimeline` that points
+  directly at the same CDN fMP4 segments, then returns the local file as
+  `DASH: <height>p`. The original HLS master is still listed as a fallback.
+- mpv's DASH demuxer selects segments by index instead of scanning the audio
+  rendition from segment 1. Desktop mpv seeks to 10:00/20:00 in ~7-15 s with
+  the manifest, versus timing out after 90 s with HLS.
+
+The generated manifest only exists for the current playback; it is stored in
+the app cache and regenerated per episode. Downloads should still use the HLS
+entry because the DASH entry points at a local manifest.
+
 ## Workarounds
 
-- Use the **WebView** button on the anime details page and watch on the site;
-  the browser player seeks correctly.
-- Use an external player with its own HLS stack (e.g. VLC).
-- Avoid resume/seek in the built-in player; play from the start.
+- Use the **DASH** entry in the video list; seeking works through the generated
+  manifest.
+- If DASH playback fails on a build without the ffmpeg DASH demuxer, use the
+  **HLS** entry and avoid seeking, or use the WebView button.
+- Use an external player with its own HLS stack (e.g. VLC), though it will not
+  see the extension's local DASH manifest.
+- Avoid resume/seek in the built-in player when using the HLS entry; play from
+  the start.
 
 ## Suggested upstream fix
 

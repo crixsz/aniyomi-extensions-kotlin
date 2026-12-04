@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.animeextension.en.hentaihavenxx
 
+import android.app.Application
 import android.util.Log
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
@@ -25,6 +26,11 @@ import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import org.jsoup.parser.Parser
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
+import java.io.File
+import java.util.Locale
+import kotlin.math.roundToLong
 
 class HentaiHavenXX : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
 
@@ -37,6 +43,8 @@ class HentaiHavenXX : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
     override val supportsLatest = true
 
     private val preferences by getPreferencesLazy()
+
+    private val context = Injekt.get<Application>()
 
     override fun headersBuilder(): Headers.Builder {
         return super.headersBuilder()
@@ -285,6 +293,17 @@ class HentaiHavenXX : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
                     // Handing the player a variant URL alone plays it silently.
                     val audioTracks = masterHttpUrl?.let { parseAudioTracks(playlist, it) }.orEmpty()
                     Log.d(TAG, "videoListParse: found ${audioTracks.size} audio track(s): ${audioTracks.map { it.url }}")
+
+                    // mpv's HLS demuxer scans this provider's separate audio rendition
+                    // from the first segment on seek, which stalls playback for minutes.
+                    // A DASH manifest built from the same segments lets mpv seek by
+                    // segment index instead. Keep the HLS master below as a fallback.
+                    val audioPlaylistUrl = audioTracks.firstOrNull()?.url
+                    val dashVariants = masterHttpUrl?.let { parseDashVariants(playlist, it) }.orEmpty()
+                    if (audioPlaylistUrl != null && dashVariants.isNotEmpty()) {
+                        addDashVideos(videoList, masterUrl, dashVariants, audioPlaylistUrl, videoHeaders)
+                    }
+
                     val separator = "#EXT-X-STREAM-INF:"
                     if (playlist.contains(separator)) {
                         if (audioTracks.isNotEmpty()) {
@@ -399,6 +418,202 @@ class HentaiHavenXX : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
             .toList()
     }
 
+    private data class HlsMedia(
+        val initUrl: String,
+        val segmentUrls: List<String>,
+        val durationsUs: List<Long>,
+    ) {
+        val totalUs: Long get() = durationsUs.sum()
+    }
+
+    private data class DashVariant(
+        val url: String,
+        val width: Int?,
+        val height: Int?,
+        val bandwidth: Int?,
+        val codecs: String?,
+    )
+
+    private data class SegmentTemplate(
+        val baseUrl: String,
+        val prefix: String,
+        val startNumber: Int,
+        val suffix: String,
+    )
+
+    private fun parseDashVariants(masterPlaylist: String, masterUrl: HttpUrl): List<DashVariant> {
+        val separator = "#EXT-X-STREAM-INF:"
+        return masterPlaylist.split(separator)
+            .drop(1)
+            .mapNotNull { entry ->
+                val attributes = entry.substringBefore("\n").trim()
+                val relUrl = entry.lineSequence()
+                    .drop(1)
+                    .firstOrNull { it.isNotBlank() && !it.trimStart().startsWith("#") }
+                    ?.trim()
+                    ?: return@mapNotNull null
+                val resolution = Regex("""RESOLUTION=(\d+)x(\d+)""").find(attributes)
+                DashVariant(
+                    url = masterUrl.resolve(relUrl)?.toString() ?: relUrl,
+                    width = resolution?.groupValues?.get(1)?.toIntOrNull(),
+                    height = resolution?.groupValues?.get(2)?.toIntOrNull(),
+                    bandwidth = Regex("""BANDWIDTH=(\d+)""").find(attributes)?.groupValues?.get(1)?.toIntOrNull(),
+                    codecs = Regex("""CODECS="([^"]+)"""").find(attributes)?.groupValues?.get(1),
+                )
+            }
+    }
+
+    private fun fetchHlsMedia(url: String, headers: Headers): HlsMedia? {
+        val body = try {
+            client.newCall(GET(url, headers)).execute().use { response ->
+                if (!response.isSuccessful) {
+                    Log.w(TAG, "videoListParse: media playlist $url failed with code ${response.code}")
+                    return null
+                }
+                response.body.string()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "videoListParse: error fetching media playlist $url", e)
+            return null
+        }
+
+        if (!body.contains("#EXT-X-ENDLIST")) return null
+
+        val init = Regex("""#EXT-X-MAP:URI="([^"]+)"""").find(body)?.groupValues?.get(1) ?: return null
+        val durations = Regex("""#EXTINF:\s*([0-9.]+)""")
+            .findAll(body)
+            .map { (it.groupValues[1].toDouble() * 1_000_000).roundToLong() }
+            .toList()
+        val segmentUrls = body.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .toList()
+        if (durations.size != segmentUrls.size || segmentUrls.isEmpty()) return null
+
+        val playlistUrl = url.toHttpUrlOrNull() ?: return null
+        val resolvedSegments = segmentUrls.map { playlistUrl.resolve(it)?.toString() ?: return null }
+        val initUrl = playlistUrl.resolve(init)?.toString() ?: return null
+        return HlsMedia(initUrl, resolvedSegments, durations)
+    }
+
+    private fun extractSegmentTemplate(segmentUrls: List<String>): SegmentTemplate? {
+        val first = segmentUrls.first().substringAfterLast('/')
+        val match = Regex("""^(.+?)(\d+)(\D*)$""").find(first) ?: return null
+        val prefix = match.groupValues[1]
+        val startNumber = match.groupValues[2].toInt()
+        val suffix = match.groupValues[3]
+        val baseUrl = segmentUrls.first().substringBeforeLast('/', "")
+        if (baseUrl.isEmpty()) return null
+
+        segmentUrls.forEachIndexed { index, url ->
+            if (url.substringBeforeLast('/', "") != baseUrl) return null
+            val name = url.substringAfterLast('/')
+            val current = Regex("""^(.+?)(\d+)(\D*)$""").find(name) ?: return null
+            if (current.groupValues[1] != prefix || current.groupValues[3] != suffix) return null
+            if (current.groupValues[2].toInt() != startNumber + index) return null
+        }
+
+        return SegmentTemplate(baseUrl, prefix, startNumber, suffix)
+    }
+
+    private fun dashTimeline(durations: List<Long>): String {
+        val builder = StringBuilder()
+        var index = 0
+        while (index < durations.size) {
+            val duration = durations[index]
+            var repeats = 1
+            while (index + repeats < durations.size && durations[index + repeats] == duration) {
+                repeats++
+            }
+            builder.append("<S")
+            if (index == 0) builder.append(""" t="0"""")
+            builder.append(""" d="$duration"""")
+            if (repeats > 1) builder.append(""" r="${repeats - 1}"""")
+            builder.append("/>")
+            index += repeats
+        }
+        return builder.toString()
+    }
+
+    private fun buildDashManifest(
+        video: HlsMedia,
+        audio: HlsMedia,
+        variant: DashVariant,
+    ): String? {
+        val videoTemplate = extractSegmentTemplate(video.segmentUrls) ?: return null
+        val audioTemplate = extractSegmentTemplate(audio.segmentUrls) ?: return null
+        val codecs = variant.codecs?.split(',')
+        val videoCodecs = codecs?.firstOrNull() ?: "avc1.4d4028"
+        val audioCodecs = codecs?.getOrNull(1) ?: "mp4a.40.2"
+        val duration = String.format(Locale.US, "%.3f", video.totalUs / 1_000_000.0)
+        val videoMedia = "${videoTemplate.baseUrl}/${videoTemplate.prefix}\$Number\$${videoTemplate.suffix}"
+        val audioMedia = "${audioTemplate.baseUrl}/${audioTemplate.prefix}\$Number\$${audioTemplate.suffix}"
+
+        val width = variant.width?.let { """ width="$it"""" } ?: ""
+        val height = variant.height?.let { """ height="$it"""" } ?: ""
+        val bandwidth = variant.bandwidth?.let { """ bandwidth="$it"""" } ?: ""
+
+        return """<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT${duration}S" minBufferTime="PT2S" profiles="urn:mpeg:dash:profile:isoff-live:2011">
+ <Period start="PT0S">
+  <AdaptationSet contentType="video" mimeType="video/mp4" segmentAlignment="true" startWithSAP="1">
+   <Representation id="v"$bandwidth$width$height codecs="${xmlEscape(videoCodecs)}">
+    <SegmentTemplate timescale="1000000" initialization="${xmlEscape(video.initUrl)}" media="${xmlEscape(videoMedia)}" startNumber="${videoTemplate.startNumber}">
+     <SegmentTimeline>${dashTimeline(video.durationsUs)}</SegmentTimeline>
+    </SegmentTemplate>
+   </Representation>
+  </AdaptationSet>
+  <AdaptationSet contentType="audio" mimeType="audio/mp4" segmentAlignment="true" startWithSAP="1">
+   <Representation id="a" codecs="${xmlEscape(audioCodecs)}">
+    <SegmentTemplate timescale="1000000" initialization="${xmlEscape(audio.initUrl)}" media="${xmlEscape(audioMedia)}" startNumber="${audioTemplate.startNumber}">
+     <SegmentTimeline>${dashTimeline(audio.durationsUs)}</SegmentTimeline>
+    </SegmentTemplate>
+   </Representation>
+  </AdaptationSet>
+ </Period>
+</MPD>"""
+    }
+
+    private fun addDashVideos(
+        videoList: MutableList<Video>,
+        masterUrl: String,
+        variants: List<DashVariant>,
+        audioUrl: String,
+        headers: Headers,
+    ) {
+        val audio = fetchHlsMedia(audioUrl, headers) ?: run {
+            Log.w(TAG, "videoListParse: could not parse audio playlist for DASH manifest")
+            return
+        }
+
+        variants.forEach { variant ->
+            val video = fetchHlsMedia(variant.url, headers) ?: return@forEach
+            val manifest = buildDashManifest(video, audio, variant) ?: return@forEach
+            val file = cacheDashManifest(masterUrl, variant.height, manifest) ?: return@forEach
+            val label = variant.height?.let { "DASH: ${it}p" } ?: "DASH: Auto"
+            Log.d(TAG, "videoListParse: adding $label -> ${file.absolutePath}")
+            videoList.add(Video(masterUrl, label, "file://${file.absolutePath}", headers = headers))
+        }
+    }
+
+    private fun cacheDashManifest(masterUrl: String, height: Int?, manifest: String): File? {
+        return try {
+            val directory = File(context.cacheDir, CACHE_DIR).apply { mkdirs() }
+            val file = File(directory, "${masterUrl.hashCode()}_${height ?: 0}.mpd")
+            file.writeText(manifest)
+            file
+        } catch (e: Exception) {
+            Log.e(TAG, "videoListParse: failed to cache DASH manifest", e)
+            null
+        }
+    }
+
+    private fun xmlEscape(value: String): String = value
+        .replace("&", "&amp;")
+        .replace("\"", "&quot;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+
     override fun videoListSelector() = throw UnsupportedOperationException()
     override fun videoFromElement(element: Element) = throw UnsupportedOperationException()
     override fun videoUrlParse(document: Document) = throw UnsupportedOperationException()
@@ -445,6 +660,7 @@ class HentaiHavenXX : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
     companion object {
         private const val TAG = "HentaiHavenXX"
         private const val IMAGE_HOST = "https://img.hentaihaven.xxx"
+        private const val CACHE_DIR = "hentaihavenxx"
         private val RESOLUTION_REGEX = Regex("""RESOLUTION=\d+x(\d+)""")
         private const val PREF_QUALITY_KEY = "preferred_quality"
         private const val PREF_QUALITY_TITLE = "Preferred video quality"
