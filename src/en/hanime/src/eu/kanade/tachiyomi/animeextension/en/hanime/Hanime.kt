@@ -1,6 +1,5 @@
 package eu.kanade.tachiyomi.animeextension.en.hanime
 
-import android.util.Base64
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
@@ -11,20 +10,23 @@ import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
+import eu.kanade.tachiyomi.lib.playlistutils.PlaylistUtils
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.POST
-import eu.kanade.tachiyomi.util.asJsoup
+import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.util.parseAs
 import extensions.utils.getPreferencesLazy
-import kotlinx.serialization.json.Json
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import okhttp3.Headers
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
-import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
-import uy.kohesive.injekt.injectLazy
 import java.util.Locale
 
 class Hanime : ConfigurableAnimeSource, AnimeHttpSource() {
@@ -37,231 +39,359 @@ class Hanime : ConfigurableAnimeSource, AnimeHttpSource() {
 
     override val supportsLatest = true
 
+    private val preferences by getPreferencesLazy()
+
+    private val playlistUtils by lazy { PlaylistUtils(client, headers) }
+
     override fun headersBuilder() = super.headersBuilder()
         .add("Referer", "$baseUrl/")
         .add("Origin", baseUrl)
 
-    private var authCookie: String? = null
+    /** Headers used for stream requests (playlists, segments and AES key). */
+    private fun videoHeaders(): Headers = headers.newBuilder()
+        .set("Accept", "*/*")
+        .set("Referer", "https://player.hanime.tv/")
+        .set("Origin", "https://player.hanime.tv")
+        .removeAll("Content-Type")
+        .build()
 
-    private val json: Json by injectLazy()
+    // ── Search API (v11) ───────────────────────────────────────────────
 
-    private val preferences by getPreferencesLazy()
+    /** The v11 endpoint returns the whole catalogue in one response. */
+    @Volatile
+    private var cachedSearchHits: List<HitsModel>? = null
 
-    private fun searchRequestBody(query: String, page: Int, filters: AnimeFilterList): RequestBody {
-        val (includedTags, blackListedTags, brands, tagsMode, orderBy, ordering) = getSearchParameters(filters)
+    @Volatile
+    private var cachedSearchHitsTimestamp = 0L
 
-        return """
-            {"search_text": "$query",
-            "tags": $includedTags,
-            "tags_mode":"$tagsMode",
-            "brands": $brands,
-            "blacklist": $blackListedTags,
-            "order_by": "$orderBy",
-            "ordering": "$ordering",
-            "page": ${page - 1}}
-        """.trimIndent().toRequestBody("application/json".toMediaType())
+    private val searchCacheMutex = Mutex()
+
+    private suspend fun fetchSearchHits(): List<HitsModel> {
+        val now = System.currentTimeMillis()
+        cachedSearchHits?.let { cached ->
+            if (now - cachedSearchHitsTimestamp < SEARCH_CACHE_TTL_MS) return cached
+        }
+
+        return searchCacheMutex.withLock {
+            val nowLocked = System.currentTimeMillis()
+            cachedSearchHits?.let { cached ->
+                if (nowLocked - cachedSearchHitsTimestamp < SEARCH_CACHE_TTL_MS) return@withLock cached
+            }
+
+            val signature = HanimeSignature.generate()
+            val searchHeaders = headers.newBuilder().apply {
+                add("x-signature-version", "web2")
+                add("x-signature", signature.signature)
+                add("x-time", signature.time)
+                add("x-csrf-token", "null")
+            }.build()
+
+            val result = client.newCall(GET(SEARCH_URL, searchHeaders)).await().use { response ->
+                response.body.string().ifEmpty { "{}" }.parseAs<SearchResponse>().data
+            }
+
+            cachedSearchHits = result
+            cachedSearchHitsTimestamp = System.currentTimeMillis()
+            result
+        }
     }
 
-    private val popularRequestHeaders =
-        Headers.headersOf("authority", "search.htv-services.com", "accept", "application/json, text/plain, */*", "content-type", "application/json;charset=UTF-8")
+    // ── Popular / Search / Latest ──────────────────────────────────────
 
-    override fun popularAnimeRequest(page: Int): Request =
-        POST("https://search.htv-services.com/", popularRequestHeaders, searchRequestBody("", page, AnimeFilterList()))
+    override suspend fun getPopularAnime(page: Int): AnimesPage {
+        return paginateHits(fetchSearchHits(), page, orderBy = "likes", ordering = "desc")
+    }
 
-    override fun popularAnimeParse(response: Response) = parseSearchJson(response)
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
+        val (includedTags, blackListedTags, brands, tagsMode, orderBy, ordering) = getSearchParameters(filters)
+        return paginateHits(
+            hits = fetchSearchHits(),
+            page = page,
+            query = query,
+            includedTags = includedTags,
+            blackListedTags = blackListedTags,
+            brands = brands,
+            tagsMode = tagsMode,
+            orderBy = orderBy,
+            ordering = ordering,
+        )
+    }
 
-    private fun parseSearchJson(response: Response): AnimesPage {
-        val jsonLine = response.body.string().ifEmpty { return AnimesPage(emptyList(), false) }
+    override suspend fun getLatestUpdates(page: Int): AnimesPage {
+        return paginateHits(fetchSearchHits(), page, orderBy = "created_at_unix", ordering = "desc")
+    }
 
-        val jResponse = jsonLine.parseAs<HAnimeResponse>()
-        val hasNextPage = jResponse.page < jResponse.nbPages - 1
-        val array = jResponse.hits.parseAs<Array<HitsModel>>()
+    override fun popularAnimeRequest(page: Int): Request = throw UnsupportedOperationException()
 
-        val animeList = array.groupBy { getTitle(it.name) }.map { (_, items) -> items.first() }.map { item ->
+    override fun popularAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
+
+    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request =
+        throw UnsupportedOperationException()
+
+    override fun searchAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
+
+    override fun latestUpdatesRequest(page: Int): Request = throw UnsupportedOperationException()
+
+    override fun latestUpdatesParse(response: Response): AnimesPage = throw UnsupportedOperationException()
+
+    // ── Hit parsing & pagination ───────────────────────────────────────
+
+    private fun parseHitsToAnimeList(hits: List<HitsModel>): List<SAnime> =
+        hits.groupBy { getTitle(it.name) }.map { (_, items) -> items.first() }.map { item ->
             SAnime.create().apply {
                 title = getTitle(item.name)
                 thumbnail_url = item.coverUrl
                 author = item.brand
-                description = item.description?.replace(Regex("<[^>]*>"), "")
+                description = item.description?.replace(HTML_TAG_REGEX, "")
                 status = SAnime.UNKNOWN
                 genre = item.tags.joinToString { it }
                 initialized = true
-                setUrlWithoutDomain("https://hanime.tv/videos/hentai/" + item.slug)
+                setUrlWithoutDomain("$baseUrl/videos/hentai/${item.slug}")
             }
         }
 
-        return AnimesPage(animeList, hasNextPage)
-    }
+    private fun paginateHits(
+        hits: List<HitsModel>,
+        page: Int,
+        query: String = "",
+        includedTags: List<String> = emptyList(),
+        blackListedTags: List<String> = emptyList(),
+        brands: List<String> = emptyList(),
+        tagsMode: String = "OR",
+        orderBy: String = "likes",
+        ordering: String = "desc",
+    ): AnimesPage {
+        var filtered = hits
 
-    private fun isNumber(num: String) = (num.toIntOrNull() != null)
+        if (query.isNotEmpty()) {
+            val lowerQuery = query.lowercase(Locale.US)
+            filtered = filtered.filter { hit ->
+                hit.name.lowercase(Locale.US).contains(lowerQuery) ||
+                    hit.tags.any { tag -> tag.lowercase(Locale.US).contains(lowerQuery) } ||
+                    (hit.brand?.lowercase(Locale.US)?.contains(lowerQuery) == true)
+            }
+        }
+
+        if (includedTags.isNotEmpty()) {
+            val lowerTags = includedTags.map { it.lowercase(Locale.US) }
+            val isAndMode = tagsMode.equals("and", ignoreCase = true)
+            filtered = filtered.filter { hit ->
+                if (isAndMode) {
+                    lowerTags.all { tag -> hit.tags.any { it.lowercase(Locale.US) == tag } }
+                } else {
+                    lowerTags.any { tag -> hit.tags.any { it.lowercase(Locale.US) == tag } }
+                }
+            }
+        }
+
+        if (blackListedTags.isNotEmpty()) {
+            val lowerBlacklist = blackListedTags.map { it.lowercase(Locale.US) }
+            filtered = filtered.filterNot { hit ->
+                lowerBlacklist.any { tag -> hit.tags.any { it.lowercase(Locale.US) == tag } }
+            }
+        }
+
+        if (brands.isNotEmpty()) {
+            val lowerBrands = brands.map { it.lowercase(Locale.US) }
+            filtered = filtered.filter { hit -> hit.brand?.lowercase(Locale.US) in lowerBrands }
+        }
+
+        val sorted = if (orderBy == "random") {
+            val seed = if (cachedSearchHitsTimestamp != 0L) cachedSearchHitsTimestamp else 1337L
+            val shuffled = filtered.distinctBy { getTitle(it.name) }.shuffled(kotlin.random.Random(seed))
+            if (ordering == "asc") shuffled.reversed() else shuffled
+        } else {
+            val comparator: Comparator<HitsModel> = when (orderBy) {
+                "views" -> compareByDescending { it.views ?: 0L }
+                "likes" -> compareByDescending { it.likes ?: 0L }
+                "created_at_unix", "published_at_unix" -> compareByDescending { it.createdAtUnix ?: 0L }
+                "released_at_unix" -> compareByDescending { it.releasedAtUnix ?: 0L }
+                "title_sortable" -> compareByDescending { it.name.lowercase(Locale.US) }
+                else -> compareByDescending { it.likes ?: 0L }
+            }
+            val sortedList = if (ordering == "asc") filtered.sortedWith(comparator.reversed()) else filtered.sortedWith(comparator)
+            sortedList.distinctBy { getTitle(it.name) }
+        }
+
+        val fromIndex = (page - 1) * PAGE_SIZE
+        val toIndex = minOf(fromIndex + PAGE_SIZE, sorted.size)
+        val pageItems = if (fromIndex < sorted.size) sorted.subList(fromIndex, toIndex) else emptyList()
+
+        return AnimesPage(parseHitsToAnimeList(pageItems), toIndex < sorted.size)
+    }
 
     private fun getTitle(title: String): String {
-        return if (title.contains(" Ep ")) {
-            title.split(" Ep ")[0].trim()
-        } else {
-            if (isNumber(title.trim().split(" ").last())) {
-                val split = title.trim().split(" ")
-                split.slice(0..split.size - 2).joinToString(" ").trim()
-            } else {
-                title.trim()
+        val trimmed = title.trim()
+        if (trimmed.contains(" Ep ")) return trimmed.split(" Ep ")[0].trim()
+
+        val match = EPISODE_SUFFIX_REGEX.find(trimmed) ?: return trimmed
+        val beforeNumber = trimmed.substring(0, match.range.first)
+        return when {
+            beforeNumber.trimEnd().endsWith("Season", ignoreCase = true) -> trimmed
+            PREFIX_REGEX.containsMatchIn(beforeNumber) -> trimmed
+            else -> beforeNumber.trim()
+        }
+    }
+
+    private fun formatEpisodeTitle(rawName: String?, seriesName: String, index: Int, format: String): String {
+        val fallback = "Episode ${index + 1}"
+        if (rawName == null) return fallback
+        if (format == "full") return rawName
+
+        val trimmed = rawName.trim()
+        val seasonMatch = SEASON_PATTERN_REGEX.find(trimmed)
+        if (seasonMatch != null) return "Season ${seasonMatch.groupValues[1]} - $fallback"
+
+        val epMatch = EP_PATTERN_REGEX.find(trimmed)
+        if (epMatch != null) return "Episode ${epMatch.groupValues[1]}"
+
+        val numMatch = TRAILING_NUMBER_REGEX.find(trimmed)
+        if (numMatch != null) {
+            val beforeNumber = trimmed.substring(0, numMatch.range.first)
+            if (beforeNumber.trim().equals(seriesName, ignoreCase = true)) {
+                return "Episode ${numMatch.groupValues[1]}"
             }
         }
+        return trimmed
     }
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request =
-        POST("https://search.htv-services.com/", popularRequestHeaders, searchRequestBody(query, page, filters))
+    // ── Anime details ──────────────────────────────────────────────────
 
-    override fun searchAnimeParse(response: Response): AnimesPage = parseSearchJson(response)
+    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
+        fetchSearchHits()
+        return buildAnimeFromSlug(extractSlugFromUrl(anime.url)) ?: anime
+    }
 
-    override fun animeDetailsParse(response: Response): SAnime {
-        val document = response.asJsoup()
+    override fun animeDetailsParse(response: Response): SAnime = throw UnsupportedOperationException()
+
+    private fun buildAnimeFromSlug(slug: String): SAnime? {
+        val hit = cachedSearchHits?.firstOrNull { it.slug == slug } ?: return null
         return SAnime.create().apply {
-            title = getTitle(document.select("h1.tv-title").text())
-            thumbnail_url = document.select("img.hvpi-cover").attr("src")
-            author = document.select("a.hvpimbc-text").text()
-            description = document.select("div.hvpist-description p").joinToString("\n\n") { it.text() }
+            title = getTitle(hit.name)
+            thumbnail_url = hit.coverUrl
+            author = hit.brand
+            description = hit.description?.replace(HTML_TAG_REGEX, "")
             status = SAnime.UNKNOWN
-            genre = document.select("div.hvpis-text div.btn__content").joinToString { it.text() }
+            genre = hit.tags.joinToString { it }
             initialized = true
-            setUrlWithoutDomain(document.location())
+            setUrlWithoutDomain("$baseUrl/videos/hentai/${hit.slug}")
         }
     }
 
-    override fun videoListRequest(episode: SEpisode) = GET(episode.url)
+    // ── Episodes ───────────────────────────────────────────────────────
 
-    override suspend fun getVideoList(episode: SEpisode): List<Video> = super.getVideoList(episode)
+    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+        val hits = fetchSearchHits()
+        val slug = extractSlugFromUrl(anime.url)
+        val current = hits.firstOrNull { it.slug == slug } ?: return listOf(singleEpisode(slug, anime.title))
 
-    private fun fetchVideoListPremium(episode: SEpisode): List<Video> {
-        val id = episode.url.substringAfter("?id=")
-        val headers = headers.newBuilder().add("cookie", authCookie!!)
-        val document = client.newCall(GET("$baseUrl/videos/hentai/$id", headers = headers.build())).execute().asJsoup()
+        val seriesName = getTitle(current.name)
+        val titleFormat = preferences.getString(PREF_EP_TITLE_FORMAT_KEY, PREF_EP_TITLE_FORMAT_DEFAULT)
+            ?: PREF_EP_TITLE_FORMAT_DEFAULT
 
-        val parsed = document.selectFirst("script:containsData(__NUXT__)")!!.data()
-            .substringAfter("__NUXT__=").substringBeforeLast(";").parseAs<WindowNuxt>()
-
-        return parsed.state.data.video.videos_manifest.servers.flatMap { server ->
-            server.streams.map { stream -> Video(stream.url, stream.height + "p", stream.url) }
-        }
+        return hits
+            .filter { getTitle(it.name) == seriesName }
+            .sortedByDescending { it.createdAtUnix ?: it.releasedAtUnix ?: 0L }
+            .mapIndexed { idx, hit ->
+                SEpisode.create().apply {
+                    episode_number = parseEpisodeNumber(hit.name, seriesName, idx + 1)
+                    name = formatEpisodeTitle(hit.name, seriesName, idx, titleFormat)
+                    date_upload = (hit.createdAtUnix ?: hit.releasedAtUnix ?: 0L) * 1000
+                    setUrlWithoutDomain("$baseUrl/videos/hentai/${hit.slug}")
+                }
+            }
     }
 
-    override fun videoListParse(response: Response): List<Video> {
-        val responseString = response.body.string().ifEmpty { return emptyList() }
-        val model = responseString.parseAs<VideoModel>()
-        val slug = model.hentaiVideo?.slug ?: return emptyList()
-        val startUrl = "$baseUrl/videos/hentai/$slug"
+    private fun singleEpisode(slug: String, seriesName: String): SEpisode = SEpisode.create().apply {
+        episode_number = 1f
+        name = seriesName
+        setUrlWithoutDomain("$baseUrl/videos/hentai/$slug")
+    }
 
-        val videoHeaders = headersBuilder()
-            .add("Referer", startUrl)
+    override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
+
+    // ── Videos ─────────────────────────────────────────────────────────
+
+    override suspend fun getVideoList(episode: SEpisode): List<Video> = fetchHandshakeVideos(extractSlugFromUrl(episode.url))
+
+    private suspend fun fetchHandshakeVideos(slug: String): List<Video> {
+        val signature = HanimeSignature.generate()
+        val payload = buildJsonObject {
+            put("timestamp_unix", signature.time.toLong())
+            put("directive", "htv_player_handshake")
+            put("slug", slug)
+        }.toString()
+        val token = HandshakeCipher.seal(payload)
+
+        val requestHeaders = headers.newBuilder()
+            .set("Accept", "application/json")
+            .set("Content-Type", "application/json")
+            .set("x-signature-version", "web2")
+            .set("x-signature", signature.signature)
+            .set("x-time", signature.time)
+            .set("x-csrf-token", "null")
             .build()
 
-        val apiQualities = model.videosManifest
-            ?.servers
-            ?.flatMap { server -> server.streams }
-            ?.mapNotNull { stream -> stream.height.toIntOrNull()?.let { "${it}p" } }
-            .orEmpty()
+        val requestBody = """{"token":"$token"}""".toRequestBody("application/json".toMediaType())
 
-        val highestQuality = apiQualities
-            .mapNotNull { it.removeSuffix("p").toIntOrNull() }
-            .maxOrNull()
+        return client.newCall(POST("$AUTH_BASE_URL/api/v11/handshake", requestHeaders, requestBody))
+            .await()
+            .use { response ->
+                if (!response.isSuccessful) return emptyList()
+                val xToken = response.header("x-token").orEmpty()
+                if (xToken.isEmpty()) return emptyList()
 
-        val qualities = buildList {
-            if (highestQuality != null) {
-                add("${highestQuality}p")
-                if (highestQuality >= 720) add("720p")
-                if (highestQuality >= 480) add("480p")
-                if (highestQuality >= 360) add("360p")
+                val manifest = HandshakeCipher.open(xToken).parseAs<HandshakePayload>()
+                val playerHeaders = videoHeaders()
+                withContext(Dispatchers.IO) {
+                    manifest.sources
+                        .filter { it.kind == "normal" && it.src.isNotBlank() }
+                        .flatMap { stream ->
+                            val streamUrl = resolveSourceUrl(stream.src)
+                            runCatching {
+                                playlistUtils.extractFromHls(
+                                    playlistUrl = streamUrl,
+                                    referer = "https://player.hanime.tv/",
+                                    masterHeaders = playerHeaders,
+                                    videoHeaders = playerHeaders,
+                                    videoNameGen = { quality ->
+                                        if (quality == "Video") "${stream.height ?: 0}p" else quality
+                                    },
+                                )
+                            }.getOrElse {
+                                listOf(
+                                    Video(
+                                        streamUrl,
+                                        stream.label ?: "${stream.height ?: "?"}p",
+                                        streamUrl,
+                                        playerHeaders,
+                                    ),
+                                )
+                            }
+                        }
+                }
             }
-            addAll(apiQualities)
-        }.distinct().sortedByDescending { quality -> quality.removeSuffix("p").toIntOrNull() ?: 0 }
-
-        if (qualities.isEmpty()) {
-            val interceptUrl = buildWebViewInterceptUrl(startUrl, null)
-            return listOf(Video(interceptUrl, "WebView", interceptUrl, videoHeaders))
-        }
-
-        return qualities.map { quality ->
-            val interceptUrl = buildWebViewInterceptUrl(startUrl, quality)
-            Video(interceptUrl, quality, interceptUrl, videoHeaders)
-        }
     }
 
-    private fun buildWebViewInterceptUrl(startUrl: String, quality: String?): String {
-        val payload = json.encodeToString(
-            WebViewInterceptPayload.serializer(),
-            WebViewInterceptPayload(
-                startUrl = startUrl,
-                targetUrlRegex = "https://cached\\.freeanimehentai\\.net/api/v8/guest/videos/.*/manifest(?:\\?.*)?",
-                desiredQuality = quality,
-                extractQualityFromManifest = quality != null,
-                clickSelectors = listOf(
-                    ".hvp-panel",
-                    ".play-btn",
-                    ".htv-video-player .poster",
-                    ".htv-video-player",
-                ),
-                matchMethod = "GET",
-                clickDelayMs = 1_000,
-                clickIntervalMs = 1_500,
-                clickAttempts = 4,
-                timeoutMs = 30_000,
-            ),
-        )
-        val encodedPayload = Base64.encodeToString(payload.toByteArray(), Base64.URL_SAFE or Base64.NO_WRAP)
-        return "aniyomi-webview-intercept://resolve/$encodedPayload"
-    }
+    private fun resolveSourceUrl(src: String): String =
+        if (src.startsWith("http")) src else baseUrl.trimEnd('/') + src
 
     override fun List<Video>.sort(): List<Video> {
         val quality = preferences.getString(PREF_QUALITY_KEY, PREF_QUALITY_DEFAULT)!!
         return this.sortedWith(
             compareBy(
                 { it.quality.contains(quality) },
-                { Regex("""(\d+)p""").find(it.quality)?.groupValues?.get(1)?.toIntOrNull() ?: 0 },
+                { QUALITY_RESOLUTION_REGEX.find(it.quality)?.groupValues?.get(1)?.toIntOrNull() ?: 0 },
             ),
         ).reversed()
     }
 
-    override fun episodeListRequest(anime: SAnime): Request {
-        val slug = anime.url.substringAfterLast("/")
-        return GET("$baseUrl/api/v8/video?id=$slug")
+    // ── URL helpers ────────────────────────────────────────────────────
+
+    private fun extractSlugFromUrl(url: String): String = when {
+        url.contains("id=") -> url.substringAfter("id=").substringBefore("&")
+        else -> url.substringBefore("?").substringAfterLast("/")
     }
-
-    override fun episodeListParse(response: Response): List<SEpisode> {
-        val responseString = response.body.string().ifEmpty { return emptyList() }
-        return responseString.parseAs<VideoModel>().hentaiFranchiseHentaiVideos?.mapIndexed { idx, it ->
-            SEpisode.create().apply {
-                episode_number = idx + 1f
-                name = "Episode ${idx + 1}"
-                date_upload = (it.releasedAtUnix ?: 0) * 1000
-                url = "$baseUrl/api/v8/video?id=${it.id}"
-            }
-        }?.reversed() ?: emptyList()
-    }
-
-    private fun setAuthCookie() {
-        if (authCookie == null) {
-            val cookieList = client.cookieJar.loadForRequest(baseUrl.toHttpUrl())
-            if (cookieList.isNotEmpty()) {
-                cookieList.firstOrNull { it.name == "htv3session" }?.let { authCookie = "${it.name}=${it.value}" }
-            }
-        }
-    }
-
-    private fun latestSearchRequestBody(page: Int): RequestBody {
-        return """
-            {"search_text": "",
-            "tags": [],
-            "tags_mode":"AND",
-            "brands": [],
-            "blacklist": [],
-            "order_by": "published_at_unix",
-            "ordering": "desc",
-            "page": ${page - 1}}
-        """.trimIndent().toRequestBody("application/json".toMediaType())
-    }
-
-    override fun latestUpdatesRequest(page: Int) = POST("https://search.htv-services.com/", popularRequestHeaders, latestSearchRequestBody(page))
-
-    override fun latestUpdatesParse(response: Response) = parseSearchJson(response)
 
     // Filters
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
@@ -278,9 +408,9 @@ class Hanime : ConfigurableAnimeSource, AnimeHttpSource() {
     private class TagInclusionMode : AnimeFilter.Select<String>("Included tags mode", arrayOf("And", "Or"), 0)
 
     private fun getSearchParameters(filters: AnimeFilterList): SearchParameters {
-        val includedTags = ArrayList<String>()
-        val blackListedTags = ArrayList<String>()
-        val brands = ArrayList<String>()
+        val includedTags = mutableListOf<String>()
+        val blackListedTags = mutableListOf<String>()
+        val brands = mutableListOf<String>()
         var tagsMode = "AND"
         var orderBy = "likes"
         var ordering = "desc"
@@ -289,43 +419,25 @@ class Hanime : ConfigurableAnimeSource, AnimeHttpSource() {
                 is TagList -> {
                     filter.state.forEach { tag ->
                         if (tag.isIncluded()) {
-                            includedTags.add(
-                                "\"" + tag.id.toLowerCase(
-                                    Locale.US,
-                                ) + "\"",
-                            )
+                            includedTags.add(tag.id.lowercase(Locale.US))
                         } else if (tag.isExcluded()) {
-                            blackListedTags.add(
-                                "\"" + tag.id.toLowerCase(
-                                    Locale.US,
-                                ) + "\"",
-                            )
+                            blackListedTags.add(tag.id.lowercase(Locale.US))
                         }
                     }
                 }
                 is TagInclusionMode -> {
-                    tagsMode = filter.values[filter.state].toUpperCase(Locale.US)
+                    tagsMode = filter.values[filter.state].uppercase(Locale.US)
                 }
                 is SortFilter -> {
                     if (filter.state != null) {
                         val query = sortableList[filter.state!!.index].second
-                        val value = when (filter.state!!.ascending) {
-                            true -> "asc"
-                            false -> "desc"
-                        }
-                        ordering = value
+                        ordering = if (filter.state!!.ascending) "asc" else "desc"
                         orderBy = query
                     }
                 }
                 is BrandList -> {
                     filter.state.forEach { brand ->
-                        if (brand.state) {
-                            brands.add(
-                                "\"" + brand.id.toLowerCase(
-                                    Locale.US,
-                                ) + "\"",
-                            )
-                        }
+                        if (brand.state) brands.add(brand.id.lowercase(Locale.US))
                     }
                 }
                 else -> {}
@@ -564,15 +676,47 @@ class Hanime : ConfigurableAnimeSource, AnimeHttpSource() {
         Pair("Likes", "likes"),
         Pair("Release", "released_at_unix"),
         Pair("Alphabetical", "title_sortable"),
+        Pair("Random", "random"),
     )
 
     class SortFilter(sortables: Array<String>) : AnimeFilter.Sort("Sort", sortables, Selection(2, false))
 
     // Preferences
     companion object {
+        private const val SEARCH_URL = "https://guest.freeanimehentai.net/api/v11/search_hvs"
+        private const val AUTH_BASE_URL = "https://auth.hanime.tv"
+
+        private const val PAGE_SIZE = 24
+        private const val SEARCH_CACHE_TTL_MS = 10 * 60 * 1000L
+
         private const val PREF_QUALITY_KEY = "preferred_quality"
         private const val PREF_QUALITY_DEFAULT = "1080p"
         private val QUALITY_LIST = arrayOf("1080p", "720p", "480p", "360p")
+
+        private const val PREF_EP_TITLE_FORMAT_KEY = "episode_title_format"
+        private const val PREF_EP_TITLE_FORMAT_DEFAULT = "clean"
+
+        private val HTML_TAG_REGEX by lazy { Regex("<[^>]*>") }
+        private val EPISODE_SUFFIX_REGEX by lazy { Regex("""\s(\d{1,3})$""") }
+        private val SEASON_PATTERN_REGEX by lazy { Regex("""\s+Season\s+(\d{1,3})$""", RegexOption.IGNORE_CASE) }
+        private val EP_PATTERN_REGEX by lazy { Regex("""\s+Ep\s+(\d{1,3})$""", RegexOption.IGNORE_CASE) }
+        private val TRAILING_NUMBER_REGEX by lazy { Regex("""\s+(\d{1,3})$""") }
+        private val PREFIX_REGEX by lazy { Regex("""[\s\-×x]$""", RegexOption.IGNORE_CASE) }
+        private val QUALITY_RESOLUTION_REGEX by lazy { Regex("""(\d+)p""") }
+
+        fun parseEpisodeNumber(rawName: String?, seriesName: String, fallback: Int): Float {
+            if (rawName == null) return fallback.toFloat()
+            val trimmed = rawName.trim()
+            if (SEASON_PATTERN_REGEX.containsMatchIn(trimmed)) return fallback.toFloat()
+            EP_PATTERN_REGEX.find(trimmed)?.let { return it.groupValues[1].toFloat() }
+            TRAILING_NUMBER_REGEX.find(trimmed)?.let { match ->
+                val beforeNumber = trimmed.substring(0, match.range.first)
+                if (beforeNumber.trim().equals(seriesName, ignoreCase = true)) {
+                    return match.groupValues[1].toFloat()
+                }
+            }
+            return fallback.toFloat()
+        }
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
@@ -592,5 +736,22 @@ class Hanime : ConfigurableAnimeSource, AnimeHttpSource() {
             }
         }
         screen.addPreference(videoQualityPref)
+
+        val episodeTitlePref = ListPreference(screen.context).apply {
+            key = PREF_EP_TITLE_FORMAT_KEY
+            title = "Episode title format"
+            entries = arrayOf("Clean (Episode N)", "Full (Series Name N)")
+            entryValues = arrayOf("clean", "full")
+            setDefaultValue(PREF_EP_TITLE_FORMAT_DEFAULT)
+            summary = "%s"
+
+            setOnPreferenceChangeListener { _, newValue ->
+                val selected = newValue as String
+                val index = findIndexOfValue(selected)
+                val entry = entryValues[index] as String
+                preferences.edit().putString(key, entry).commit()
+            }
+        }
+        screen.addPreference(episodeTitlePref)
     }
 }
