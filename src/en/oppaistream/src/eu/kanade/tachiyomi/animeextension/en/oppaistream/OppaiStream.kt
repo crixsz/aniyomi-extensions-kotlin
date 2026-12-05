@@ -107,7 +107,23 @@ class OppaiStream : AnimeHttpSource(), ConfigurableAnimeSource {
         val document = response.asJsoup()
         val elements = document.select("a.episode")
         val anime = elements.mapNotNull(::searchAnimeFromElement).distinctBy { it.url }
-        val hasNextPage = elements.size >= SEARCH_LIMIT
+
+        // The API caps each page at SEARCH_LIMIT results (ignoring the requested limit)
+        // and exposes the filtered total in a hidden results-num element.
+        val page = (response.request.body as? FormBody)
+            ?.let { body ->
+                (0 until body.size)
+                    .firstOrNull { body.name(it) == "page" }
+                    ?.let { body.value(it) }
+            }
+            ?.toIntOrNull() ?: 1
+        val total = document.selectFirst("div.results-num")?.text()?.toIntOrNull()
+        val hasNextPage = if (total != null) {
+            page * SEARCH_LIMIT < total
+        } else {
+            elements.size >= SEARCH_LIMIT
+        }
+
         return AnimesPage(anime, hasNextPage)
     }
 
@@ -462,7 +478,7 @@ class OppaiStream : AnimeHttpSource(), ConfigurableAnimeSource {
     }
 
     companion object {
-        private const val SEARCH_LIMIT = 16
+        private const val SEARCH_LIMIT = 15
         private const val DEFAULT_STORAGE_BASE = "https://s1.myspacecat.pictures"
         private const val EPISODE_SELECTOR = "div.wrap-episodes a.episode"
         private val DASH_RESOLUTIONS = listOf("4k", "1080", "720")
