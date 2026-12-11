@@ -21,7 +21,6 @@ import okhttp3.Response
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import java.util.concurrent.ConcurrentHashMap
 
 class WatchHentai : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
 
@@ -70,16 +69,8 @@ class WatchHentai : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
             ?: ""
         val thumbnail = img?.attr("data-src")?.takeIf { it.isNotBlank() } ?: img?.attr("src")
 
-        android.util.Log.e("WatchHentai", "Element: ${element.className()}")
-        android.util.Log.e("WatchHentai", "Link: ${link?.attr("href")}")
-        android.util.Log.e("WatchHentai", "Img title attr: ${img?.attr("title")}")
-        android.util.Log.e("WatchHentai", "Img alt attr: ${img?.attr("alt")}")
-        android.util.Log.e("WatchHentai", "Final title: $title")
-
-        anime.title = title
         anime.title = org.jsoup.parser.Parser.unescapeEntities(title, false)
         anime.thumbnail_url = thumbnail
-        android.util.Log.e("WatchHentai", "Parsed anime: ${anime.title} - ${anime.url}")
         return anime
     }
 
@@ -560,40 +551,25 @@ class WatchHentai : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
         anime.setUrlWithoutDomain(seriesUrl)
 
         // Extract thumbnail
-        val cachedPoster = seriesPosterCache[seriesUrl]
         val img = element.selectFirst("div.poster img")
         val rawThumb = img?.attr("data-src")?.takeIf { it.isNotBlank() } ?: img?.attr("src")
-        anime.thumbnail_url = cachedPoster ?: rawThumb
+        anime.thumbnail_url = deriveSeriesPoster(rawThumb, seriesUrl) ?: rawThumb
 
         return anime
     }
 
-    private val seriesPosterCache = ConcurrentHashMap<String, String>()
-    private val seriesHeroPosterRegex = Regex("""<div class="poster">.*?<img[^>]+(?:data-src|src)="([^"]+)"""", RegexOption.DOT_MATCHES_ALL)
+    private val uploadsPathRegex = Regex("""/uploads/(\d{4})/([^/]+)/""")
 
-    private fun fetchSeriesPoster(seriesUrl: String): String? {
-        if (seriesUrl.isBlank()) return null
-        seriesPosterCache[seriesUrl]?.let { return it }
-
-        val fullUrl = if (seriesUrl.startsWith("http")) seriesUrl else "$baseUrl$seriesUrl"
-        return try {
-            client.newCall(GET(fullUrl, headers)).execute().use { response ->
-                if (!response.isSuccessful) return null
-                val html = response.body.string()
-                val match = seriesHeroPosterRegex.find(html)?.groupValues?.get(1)
-                match?.takeIf { it.isNotBlank() }?.also { posterUrl ->
-                    val resolved = when {
-                        posterUrl.startsWith("//") -> "https:$posterUrl"
-                        posterUrl.startsWith("/") -> "$baseUrl$posterUrl"
-                        else -> posterUrl
-                    }
-                    seriesPosterCache[seriesUrl] = resolved
-                }
-            }
-        } catch (e: Exception) {
-            android.util.Log.e("WatchHentai", "Failed fetching series poster for $seriesUrl: ${e.message}")
-            null
-        }
+    /**
+     * Episode cards only carry a screenshot from /uploads/<year>/<slug>/<ep>/<n>_thumb.jpg. The
+     * series poster is a sibling file, so it can be built without requesting the series page.
+     */
+    private fun deriveSeriesPoster(rawThumb: String?, seriesUrl: String): String? {
+        rawThumb ?: return null
+        val slug = seriesUrl.trimEnd('/').substringAfterLast('/')
+        val match = uploadsPathRegex.find(rawThumb) ?: return null
+        if (match.groupValues[2] != slug) return null
+        return "$baseUrl/uploads/${match.groupValues[1]}/$slug/poster.jpg"
     }
 
     private fun extractPosterFromDoc(document: Document): String? {
@@ -625,15 +601,6 @@ class WatchHentai : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
             .filter { it.url.isNotBlank() }
             // The feed is episode based, so the same series can appear once per episode.
             .distinctBy { it.url }
-
-        animes.forEach { anime ->
-            if (anime.url.startsWith("/series/")) {
-                val poster = fetchSeriesPoster(anime.url)
-                if (!poster.isNullOrBlank()) {
-                    anime.thumbnail_url = poster
-                }
-            }
-        }
 
         val hasNextPage = document.select(latestUpdatesNextPageSelector()).first() != null
         return AnimesPage(animes, hasNextPage)
